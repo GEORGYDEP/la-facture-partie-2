@@ -304,6 +304,17 @@ table.res td.n{text-align:center}
 .mbox{background:var(--bg2);border:1px solid var(--border);border-radius:16px;padding:32px;max-width:420px;width:90%;text-align:center;box-shadow:0 0 40px rgba(0,0,0,0.5);animation:slideup .35s ease}
 @keyframes slideup{from{transform:translateY(30px);opacity:0}to{transform:none;opacity:1}}
 
+/* ===== REPRISE ===== */
+.resume{margin-top:18px;background:var(--bg2);border:1px solid var(--accent);border-radius:var(--radius);padding:14px 16px;max-width:46ch}
+.resume.warn{border-color:var(--orange)}
+.resume h3{font-size:1rem;margin-bottom:4px}
+.resume p{font-size:.86rem;color:var(--text2)}
+.resume ul{list-style:none;margin:8px 0 0}
+.resume li{font-size:.88rem;color:var(--text2);padding:3px 0;display:flex;gap:8px;align-items:baseline}
+.resume li .rk{flex:none;width:1.4em;text-align:center}
+.resume li.cur{color:var(--gold);font-weight:700}
+.resume li.lock{color:var(--text3)}
+
 /* ===== RESPONSIVE ===== */
 @media (max-width:768px){
   .hero{grid-template-columns:1fr}
@@ -834,13 +845,22 @@ const APP = {
   classe: localStorage.getItem('student_classe') || '',
   validated:false,
   exerciseStartTime:null, exerciseTimes:{}, exerciseScores:{}, scoreBeforeExercise:0, timerLevel:null,
-  globalTimerStart:null, globalTimerInterval:null
+  globalTimerStart:null, globalTimerInterval:null,
+  /* REPRISE */
+  levelTime:{},        // secondes déjà passées sur chaque mission non terminée (séances précédentes comprises)
+  lastLevel:null,      // dernière mission ouverte : c'est là que l'élève reprend
+  ready:false,         // vrai quand la progression a été rechargée : la sauvegarde locale est alors autorisée
+  resume:null,         // résultat de la recherche de progression (source, échec éventuel)
+  resumeElapsed:0, retrying:false, lastSeen:Date.now()
 };
 function key(l,i){ return l + '_' + i; }
 function getQ(l,i){ return LEVELS[l].questions[i]; }
 function S(l,i){
   const k = key(l,i);
-  if (APP.qs[k]) return APP.qs[k];
+  if (!APP.qs[k]) APP.qs[k] = newState(l,i);
+  return APP.qs[k];
+}
+function newState(l,i){
   const Q = getQ(l,i);
   const st = { att:0, done:false, status:null, earned:0, firstPts:0, fb:null, sel:null, place:{}, es:{}, vals:{}, fs:{}, bad:{}, flags:{}, fa:0, elim:{}, smSel:{}, bounced:{} };
   const seed = l*31 + i*7 + 11;
@@ -849,7 +869,7 @@ function S(l,i){
   if (Q.type === 'ordre'){ Q._labels = Q._labels || Q.steps.concat(Q.distract); st.order = shuffled(Q._labels.length, seed); }
   if (Q.type === 'trous'){ Q._bank = Q._bank || Q.answers.concat(Q.distract); st.order = shuffled(Q._bank.length, seed); }
   if (Q.type === 'sm') st.order = shuffled(Q.options.length, seed);
-  APP.qs[k] = st; return st;
+  return st;
 }
 
 /* ============================================================
@@ -866,6 +886,7 @@ function renderScreen(){
     case 'bilan':    m.innerHTML = renderBilan(APP.level); break;
   }
   updateHUD();
+  persist();           // REPRISE : l'état est enregistré sur l'appareil après chaque action
 }
 function render(){ renderScreen(); }
 
@@ -874,6 +895,11 @@ function render(){ renderScreen(); }
    ============================================================ */
 function renderWelcome(){
   const min = Math.round(DUREE_TOTALE/60/5)*5;
+  // REPRISE : undefined = rien à reprendre · null = tout est terminé · sinon, numéro de la mission à reprendre
+  const cible = (APP.validated && hasProgress()) ? resumeTarget() : undefined;
+  let startBtn = `<button class="btn" id="btnStart" onclick="startApp()">Commencer le parcours</button>`;
+  if (cible === null) startBtn = `<button class="btn gold" id="btnStart" onclick="startApp()">Voir mon bilan final ➜</button>`;
+  else if (cible !== undefined) startBtn = `<button class="btn" id="btnStart" onclick="resumeGame()">▶️ Reprendre la mission ${cible+1}</button><button class="btn ghost" id="btnPath" onclick="startApp()">🗺️ Parcours</button>`;
   return `<section class="screen">
   <div class="hero">
     <div>
@@ -887,7 +913,8 @@ function renderWelcome(){
         <div class="counter">⏱️ environ <b>${min}</b> min</div>
       </div>
       ${APP.validated ? `<div class="who">Connecté : <b>${esc(APP.email)}</b>${APP.classe ? ' · classe <b>' + esc(APP.classe) + '</b>' : ''}</div>` : ''}
-      <div class="btnrow"><button class="btn" id="btnStart" onclick="startApp()">Commencer le parcours</button></div>
+      ${renderResumeBox(cible)}
+      <div class="btnrow">${startBtn}</div>
       <div class="btnrow">
         <button class="lbbtn app" onclick="openLB('app')">🏆 Classement</button>
         <button class="lbbtn glob" onclick="openLB('global')">🌍 Général</button>
@@ -910,6 +937,46 @@ function startApp(){
   setScreen('hub');
 }
 function goHub(){ if (!APP.validated){ showEmailModal(); return; } setScreen('hub'); }
+/* REPRISE — encadré de l'écran d'accueil et retour direct à la bonne question */
+function levelEarned(l){ return LEVELS[l].questions.reduce((t,_,i) => { const s = APP.qs[key(l,i)]; return t + ((s && s.earned) || 0); }, 0); }
+function firstOpenQ(l){ const n = LEVELS[l].questions.length; let i = 0; while (i < n && S(l,i).done) i++; return Math.min(i, n-1); }
+function levelProgress(l){
+  const n = LEVELS[l].questions.length;
+  const nd = LEVELS[l].questions.filter((_,i) => { const s = APP.qs[key(l,i)]; return s && s.done; }).length;
+  return { started: APP.pred[l] != null || nd > 0, cur: Math.min(nd + 1, n), n, xp: levelEarned(l) };
+}
+function hasProgress(){ return Object.keys(APP.done).length > 0 || Object.keys(APP.pred).length > 0 || Object.keys(APP.qs).some(k => APP.qs[k].done); }
+function resumeTarget(){
+  if (LEVELS.every((_,l) => APP.done[l])) return null;
+  const k = APP.lastLevel;
+  if (k != null && LEVELS[k] && !APP.done[k] && isUnlocked(k)) return k;
+  return LEVELS.findIndex((_,l) => !APP.done[l] && isUnlocked(l));
+}
+function resumeGame(){
+  if (!APP.validated || !TRACKING.sessionId){ showEmailModal(); return; }
+  const l = resumeTarget();
+  if (l == null || l < 0){ setScreen('hub'); return; }
+  openLevel(l);
+}
+function renderResumeBox(cible){
+  if (!APP.validated) return '';
+  if (APP.retrying) return `<div class="resume"><h3>⏳ Recherche de ta progression…</h3></div>`;
+  if (cible === undefined){
+    if (!APP.resume || !APP.resume.failed) return '';
+    return `<div class="resume warn" id="resumeFail"><h3>⚠️ Ta progression n'a pas pu être vérifiée</h3>
+      <p>Le serveur n'a pas répondu. Si tu as déjà terminé des missions, clique sur « Réessayer » avant de commencer : sinon tu repartiras de la mission 1.</p>
+      <div class="btnrow" style="margin-top:10px"><button class="btn orange" id="btnRetry" onclick="retryResume()">🔄 Réessayer</button></div></div>`;
+  }
+  const rows = LEVELS.map((lv,l) => {
+    const d = APP.done[l];
+    if (d) return `<li><span class="rk">✓</span><span>Mission ${l+1} terminée — ${d.earned}/${d.max} XP</span></li>`;
+    if (l === cible){ const p = levelProgress(l);
+      return `<li class="cur"><span class="rk">▶</span><span>Mission ${l+1} — ${p.started ? `tu en es à la question ${p.cur} sur ${p.n}` : 'à commencer'}</span></li>`; }
+    return `<li class="lock"><span class="rk">${isUnlocked(l) ? '•' : '🔒'}</span><span>Mission ${l+1}</span></li>`;
+  }).join('');
+  return `<div class="resume" id="resumeBox"><h3>🔄 Bon retour ! Ta progression a été retrouvée.</h3>
+    <p>${cible === null ? 'Tu as terminé toutes les missions.' : 'Tu reprends là où tu t\'étais arrêté(e).'}</p><ul>${rows}</ul></div>`;
+}
 function isUnlocked(l){ return l === 0 || !!APP.done[l-1]; }
 function starsFor(r){ return r >= 0.85 ? '★★★' : r >= 0.65 ? '★★☆' : r >= 0.45 ? '★☆☆' : '☆☆☆'; }
 
@@ -921,7 +988,8 @@ function renderHub(){
   LEVELS.forEach((lv,l) => {
     const d = APP.done[l], un = isUnlocked(l);
     const cls = d ? 'done' : (un ? 'todo' : 'locked');
-    const meta = d ? `${starsFor(d.earned/d.max)} · ${d.earned}/${d.max} XP` : `${lv.questions.length} questions · ${lv.maxPoints} XP à gagner`;
+    const pr = (!d && un) ? levelProgress(l) : null;
+    const meta = d ? `${starsFor(d.earned/d.max)} · ${d.earned}/${d.max} XP` : (pr && pr.started ? `▶️ En cours : question ${pr.cur}/${pr.n} · ${pr.xp} XP déjà gagnés` : `${lv.questions.length} questions · ${lv.maxPoints} XP à gagner`);
     h += `<div class="pstep ${l%2===0?'left':'right'}">
       <div class="node ${cls}">${d ? '✓' : (un ? (l+1) : '🔒')}</div>
       <button class="lvcard" ${un ? '' : 'disabled'} onclick="openLevel(${l})" data-lv="${l}">
@@ -938,17 +1006,24 @@ function openLevel(l){
   if (!isUnlocked(l)) return;
   APP.level = l;
   if (APP.done[l]){ setScreen('bilan'); return; }
+  APP.lastLevel = l;
   if (APP.pred[l] != null){
-    const n = LEVELS[l].questions.length; let i = 0;
-    while (i < n && S(l,i).done) i++;
-    APP.q = Math.min(i, n-1); setScreen('question'); return;
+    APP.q = firstOpenQ(l); ensureLevelTimer(l); setScreen('question'); return;   // REPRISE : le chronomètre repart aussi après un rechargement
   }
   openBrief(l);
 }
 function openBrief(l){
   APP.level = l;
-  if (!APP.done[l] && (APP.timerLevel !== l || !APP.exerciseStartTime)){ startExerciseTimer(l); APP.timerLevel = l; }
+  if (APP.done[l]){ setScreen('bilan'); return; }     // une mission terminée ne se rejoue pas : on montre son bilan
+  APP.lastLevel = l;
+  ensureLevelTimer(l);
   setScreen('brief');
+}
+function ensureLevelTimer(l){
+  if (APP.done[l]) return;
+  if (APP.timerLevel === l && APP.exerciseStartTime) return;
+  pauseLevelTimer();
+  startExerciseTimer(l); APP.timerLevel = l;
 }
 function renderBrief(l){
   const lv = LEVELS[l], b = lv.brief;
@@ -973,7 +1048,7 @@ function renderBrief(l){
   </div></section>`;
 }
 function setPred(l,v){ APP.pred[l] = v; render(); }
-function goQuestions(l){ if (APP.pred[l] == null) return; APP.level = l; APP.q = 0; setScreen('question'); }
+function goQuestions(l){ if (APP.pred[l] == null) return; APP.level = l; APP.q = firstOpenQ(l); setScreen('question'); }
 
 /* ---------- QUESTION ---------- */
 function qLabel(Q){
@@ -1027,7 +1102,7 @@ function rReponse(l,i,Q,st){
   <div class="preview" id="prev">${previewTxt(st.val||'')}</div>`;
 }
 function previewTxt(v){ const r = evalExpr(v); return r === null ? '' : `🧮 ${prettyExpr(v)} → = ${fmt(r)}`; }
-function onAns(el){ const st = S(APP.level, APP.q); st.val = el.value; const p = document.getElementById('prev'); if (p) p.innerHTML = previewTxt(el.value); }
+function onAns(el){ const st = S(APP.level, APP.q); st.val = el.value; const p = document.getElementById('prev'); if (p) p.innerHTML = previewTxt(el.value); persistSoon(); }
 
 /* ---------- QCM ---------- */
 function rQcm(l,i,Q,st){
@@ -1086,7 +1161,7 @@ function rAppariement(l,i,Q,st){
     return `<div class="pairrow ${s}"><div>${p.l}</div><div>${right}</div></div>`; }).join('');
   return `<div class="qtext">${Q.q}</div><div class="pairs">${rows}</div>`;
 }
-function setPair(e,v){ const st = S(APP.level, APP.q); if (st.done) return; if (v === '') delete st.place[e]; else st.place[e] = +v; }
+function setPair(e,v){ const st = S(APP.level, APP.q); if (st.done) return; if (v === '') delete st.place[e]; else st.place[e] = +v; persistSoon(); }
 
 /* ---------- Remise en ordre ---------- */
 function rOrdre(l,i,Q,st){
@@ -1193,7 +1268,7 @@ function rFacture(l,i,Q,st){
 }
 function onFld(el){
   const st = S(APP.level, APP.q); const id = el.dataset.f;
-  st.vals[id] = el.value;
+  st.vals[id] = el.value; persistSoon();
   if (st.bad[id] && el.classList){ /* l'élève corrige : on garde le rouge jusqu'à la vérification */ }
   const bar = document.getElementById('calcbar'); if (!bar) return;
   const r = evalExpr(el.value);
@@ -1358,9 +1433,11 @@ function finishQ(l,i,status,earned,first,html){
   if (APP.streak >= 5) award('b5');
   if (Q.defi && earned / Q.pts >= 0.8) award('b6');
   checkRank();
+  persist();
 }
 function predCat(r){ return r >= 0.875 ? 1 : r >= 0.625 ? 0.75 : 0.5; }
 function finishLevel(l){
+  if (APP.done[l]){ APP.level = l; setScreen('bilan'); return; }
   const lv = LEVELS[l]; const qs = lv.questions.map((_,i) => S(l,i));
   const counts = { correct:0, hint:0, shown:0 };
   qs.forEach(s => counts[s.status]++);
@@ -1373,12 +1450,27 @@ function finishLevel(l){
   APP.level = l; setScreen('bilan');
   if (first / lv.maxPoints >= 0.7) confetti();
   sfx('level');
+  persist();
 }
 function gradeOf(r){ return r >= 0.85 ? ['A','Excellent','Tu maîtrises : garde ce rythme.'] : r >= 0.65 ? ['B','Très bien','Quelques détails à revoir dans les corrections.'] : r >= 0.45 ? ['C','Satisfaisant','Relis les corrections avant de continuer.'] : ['D','À retravailler','Reprends ton cours et les corrections, puis refais les calculs sur papier.']; }
 function medalOf(r){ return r >= 0.9 ? '🏆' : r >= 0.7 ? '🥇' : r >= 0.5 ? '🥈' : '🥉'; }
 function legend(){ return `<div class="legend"><span><span class="dot" style="background:var(--success)"></span>Juste du 1er coup</span><span><span class="dot" style="background:var(--orange)"></span>Corrigé au 2e essai</span><span><span class="dot" style="background:var(--error)"></span>Réponse montrée</span></div>`; }
+function renderBilanRepris(l, d){
+  const r = d.max ? d.earned / d.max : 0, last = l === LEVELS.length - 1;
+  return `<section class="screen"><div class="panel">
+    <div class="medal">${medalOf(r)}</div>
+    <div class="grade">Mission ${l+1} terminée</div>
+    <div class="stars">${starsFor(r)}</div>
+    <p style="text-align:center;color:var(--text2);margin-top:4px">${d.earned}/${d.max} XP${d.temps ? ' · ' + formatTime(d.temps) : ''}</p>
+    <div class="predline">🔄 Tu as terminé cette mission lors d'une séance précédente. Ton score a été récupéré ; le détail question par question n'a pas été conservé.</div>
+    <div class="btnrow c">
+      ${last ? `<button class="btn gold" id="btnNextLv" onclick="setScreen('hub')">Voir mon bilan final ➜</button>` : `<button class="btn" id="btnNextLv" onclick="openLevel(${l+1})">Mission suivante ➜</button>`}
+      <button class="btn ghost" onclick="setScreen('hub')">🗺️ Parcours</button>
+    </div></div></section>`;
+}
 function renderBilan(l){
   const lv = LEVELS[l], d = APP.done[l]; if (!d) return renderHub();
+  if (d.fromServer) return renderBilanRepris(l, d);
   const r1 = d.first / d.max, g = gradeOf(r1);
   const p = PRED.find(x => x.v === APP.pred[l]);
   const real = predCat(d.counts.correct / d.n);
@@ -1398,7 +1490,7 @@ function renderBilan(l){
     <tr><td><b>Total</b> : ✅ ${d.counts.correct} · 🔄 ${d.counts.hint} · 👁 ${d.counts.shown}</td><td></td><td class="n"><b>${d.earned}/${d.max}</b></td></tr></table>
     ${predTxt ? `<div class="predline">🔮 ${predTxt}</div>` : ''}
     <div class="btnrow c">
-      ${last ? `<button class="btn gold" id="btnNextLv" onclick="setScreen('hub')">Voir mon bilan final ➜</button>` : `<button class="btn" id="btnNextLv" onclick="openBrief(${l+1})">Mission suivante ➜</button>`}
+      ${last ? `<button class="btn gold" id="btnNextLv" onclick="setScreen('hub')">Voir mon bilan final ➜</button>` : `<button class="btn" id="btnNextLv" onclick="openLevel(${l+1})">Mission suivante ➜</button>`}
       <button class="btn ghost" onclick="setScreen('hub')">🗺️ Parcours</button>
     </div></div></section>`;
 }
@@ -1407,37 +1499,49 @@ function renderBilan(l){
 function bilanIndicateurs(){
   const acc = {};
   LEVELS.forEach((lv,l) => lv.questions.forEach((q,i) => {
-    const a = acc[q.ind] || (acc[q.ind] = { pts:0, max:0 });
+    const a = acc[q.ind] || (acc[q.ind] = { pts:0, max:0, est:false });
     a.max += q.pts; a.pts += (APP.qs[key(l,i)] && APP.qs[key(l,i)].earned) || 0;
+    if (APP.qs[key(l,i)] && APP.qs[key(l,i)].est) a.est = true;      // REPRISE : mission dont seul le score global est connu
   }));
   const statut = r => r >= 0.8 ? 'atteint' : r >= 0.5 ? 'encours' : 'nonatteint';
   return CRITERES.map(c => {
-    const inds = c.indicateurs.map(ind => { const a = acc[ind.id] || { pts:0, max:0 }; const r = a.max ? a.pts/a.max : 0; return Object.assign({}, ind, { ratio:r, statut:statut(r) }); });
+    const inds = c.indicateurs.map(ind => { const a = acc[ind.id] || { pts:0, max:0 }; const r = a.max ? a.pts/a.max : 0; return Object.assign({}, ind, { ratio:r, statut:statut(r), est:!!a.est }); });
     const tot = c.indicateurs.reduce((t,ind) => { const a = acc[ind.id] || { pts:0, max:0 }; return { pts:t.pts + a.pts, max:t.max + a.max }; }, { pts:0, max:0 });
     const r = tot.max ? tot.pts/tot.max : 0;
-    return { id:c.id, nom:c.nom, ratio:r, statut:statut(r), indicateurs:inds };
+    return { id:c.id, nom:c.nom, ratio:r, statut:statut(r), est:inds.some(x => x.est), indicateurs:inds };
   });
 }
 const ST_LBL = { atteint:'✅ Atteint', encours:'🟠 En cours d\'acquisition', nonatteint:'❌ Non atteint' };
 function renderFinal(){
-  const tot = LEVELS.reduce((t,_,l) => { const d = APP.done[l]; return { e:t.e + d.earned, m:t.m + d.max, f:t.f + d.first, c:t.c + d.counts.correct, h:t.h + d.counts.hint, s:t.s + d.counts.shown }; }, { e:0, m:0, f:0, c:0, h:0, s:0 });
-  const r1 = tot.f / tot.m, g = gradeOf(r1), rk = RANKS[rankIndex(APP.score)];
+  // REPRISE : pour une mission reprise depuis le serveur (fromServer), seul le score global est connu
+  const repris = LEVELS.map((_,l) => l).filter(l => APP.done[l].fromServer);
+  const tot = LEVELS.reduce((t,_,l) => { const d = APP.done[l];
+    t.e += d.earned; t.m += d.max;
+    if (!d.fromServer){ t.f += d.first; t.fm += d.max; t.c += d.counts.correct; t.h += d.counts.hint; t.s += d.counts.shown; }
+    return t; }, { e:0, m:0, f:0, fm:0, c:0, h:0, s:0 });
+  const r1 = tot.fm ? tot.f / tot.fm : tot.e / tot.m, g = gradeOf(r1), rk = RANKS[rankIndex(APP.score)];
+  const liste = a => a.map(l => l + 1).join(a.length === 2 ? ' et ' : ', ');
+  const r1Txt = !repris.length ? `réussite au 1er essai : ${Math.round(r1*100)} %`
+    : tot.fm ? `réussite au 1er essai (mission${LEVELS.length - repris.length > 1 ? 's' : ''} ${liste(LEVELS.map((_,l) => l).filter(l => !APP.done[l].fromServer))}) : ${Math.round(r1*100)} %`
+    : `score : ${Math.round(r1*100)} %`;
+  const noteRepris = !repris.length ? '' : `<p class="predline">🔄 Mission${repris.length > 1 ? 's' : ''} ${liste(repris)} : terminée${repris.length > 1 ? 's' : ''} lors d'une séance précédente. Seul le score a été récupéré, pas le détail question par question : pour ${repris.length > 1 ? 'ces missions' : 'cette mission'}, le bilan par indicateur est une estimation, signalée par « ≈ ».</p>`;
   const name = APP.email ? APP.email.split('@')[0].split(/[._-]/).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') : '';
   const today = new Date().toLocaleDateString('fr-BE');
   const crit = bilanIndicateurs();
   const allOk = crit.every(c => c.indicateurs.every(i => i.statut === 'atteint'));
-  const rows = LEVELS.map((lv,l) => { const d = APP.done[l]; return `<tr><td>${lv.icon} Mission ${l+1}</td><td class="n">${d.counts.correct}</td><td class="n">${d.counts.hint}</td><td class="n">${d.counts.shown}</td><td class="n">${starsFor(d.earned/d.max)}</td><td class="n">${d.earned}/${d.max}</td></tr>`; }).join('');
+  const rows = LEVELS.map((lv,l) => { const d = APP.done[l], c = d.fromServer ? { correct:'—', hint:'—', shown:'—' } : d.counts; return `<tr><td>${lv.icon} Mission ${l+1}</td><td class="n">${c.correct}</td><td class="n">${c.hint}</td><td class="n">${c.shown}</td><td class="n">${starsFor(d.earned/d.max)}</td><td class="n">${d.earned}/${d.max}</td></tr>`; }).join('');
   setTimeout(() => { if (r1 >= 0.7 && !APP.finalConfetti){ APP.finalConfetti = true; confetti(); } }, 300);
   return `<div class="panel final fiche" id="finalBilan">
     <div class="medal">${medalOf(r1)}</div>
     <div class="grade">Parcours terminé — ${g[0]} · ${g[1]}</div>
-    <p style="text-align:center;color:var(--text2)">${name ? esc(name) + ' · ' : ''}${today} · ${tot.e}/${tot.m} XP · réussite au 1er essai : ${Math.round(r1*100)} %<br>Rang atteint : ${rk.icon} ${rk.name} · meilleure série : ${APP.bestStreak} · badges : ${APP.badges.size}/${BADGES.length}</p>
+    <p style="text-align:center;color:var(--text2)">${name ? esc(name) + ' · ' : ''}${today} · ${tot.e}/${tot.m} XP · ${r1Txt}<br>Rang atteint : ${rk.icon} ${rk.name} · meilleure série : ${APP.bestStreak} · badges : ${APP.badges.size}/${BADGES.length}</p>
     ${legend()}
     <table class="res"><tr><th>Mission</th><th style="text-align:center">✅</th><th style="text-align:center">🔄</th><th style="text-align:center">👁</th><th style="text-align:center">Étoiles</th><th style="text-align:center">XP</th></tr>${rows}
     <tr><td><b>Total</b></td><td class="n"><b>${tot.c}</b></td><td class="n"><b>${tot.h}</b></td><td class="n"><b>${tot.s}</b></td><td></td><td class="n"><b>${tot.e}/${tot.m}</b></td></tr></table>
     <h3 style="margin-top:18px;font-size:1.1rem">📋 Ce que tu maîtrises</h3>
-    ${crit.map(c => `<div class="crit"><h4><span>${c.id} — ${c.nom}</span><span class="st ${c.statut}">${ST_LBL[c.statut]}</span></h4>
-      ${c.indicateurs.map(i => `<div class="ind"><span>${i.texte}</span><span class="st ${i.statut}">${ST_LBL[i.statut]}</span></div>
+    ${noteRepris}
+    ${crit.map(c => `<div class="crit"><h4><span>${c.id} — ${c.nom}</span><span class="st ${c.statut}">${c.est ? '≈ ' : ''}${ST_LBL[c.statut]}</span></h4>
+      ${c.indicateurs.map(i => `<div class="ind"><span>${i.texte}</span><span class="st ${i.statut}">${i.est ? '≈ ' : ''}${ST_LBL[i.statut]}</span></div>
         ${i.statut !== 'atteint' ? `<div class="rev">📖 À revoir dans ton cours : <i>${i.chapitre}</i> — ${i.revoir}.</div>` : ''}`).join('')}</div>`).join('')}
     ${allOk ? `<p class="predline">🎉 Tous les indicateurs sont atteints : tu sais compléter et rectifier une facture. Bravo pour ce travail régulier !</p>` : ''}
     <div class="btnrow c noprint">
@@ -1477,7 +1581,7 @@ function checkRank(){
 function closeRank(){ document.getElementById('rankOv').classList.remove('show'); }
 const toastQ = []; let toastBusy = false;
 function award(id){
-  if (APP.badges.has(id)) return; APP.badges.add(id);
+  if (APP.badges.has(id)) return; APP.badges.add(id); persistSoon();
   const b = BADGES.find(x => x.id === id); toastQ.push(b); nextToast(); sfx('badge');
 }
 function nextToast(){
@@ -1539,10 +1643,12 @@ function resetState(){
   APP.qs = {}; APP.score = 0; APP.streak = 0; APP.bestStreak = 0; APP.done = {}; APP.completed = new Set();
   APP.pred = {}; APP.badges = new Set(); APP.rankIdx = 0; APP.level = null; APP.q = 0; APP.finalConfetti = false;
   APP.exerciseTimes = {}; APP.exerciseScores = {}; APP.scoreBeforeExercise = 0; APP.exerciseStartTime = null; APP.timerLevel = null;
+  APP.levelTime = {}; APP.lastLevel = null; APP.resumeElapsed = 0;
 }
 function restartGame(){
   TRACKING.sessionId = new Date().toISOString();   // ⚠️ nouvelle session
   resetState();
+  APP.resume = null;
   APP.globalTimerStart = Date.now();
   setScreen('hub');
 }
@@ -1564,6 +1670,7 @@ function validateEmail(){
   const btn = document.getElementById('emailBtn');
   const errDiv = document.getElementById('emailError');
   const email = input.value.trim().toLowerCase();
+  if (btn.disabled) return;                 // une vérification est déjà en cours (touche Entrée répétée)
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){
     errDiv.textContent = '⚠️ Entre une adresse email valide.'; input.style.borderColor = '#ff4060'; return;
   }
@@ -1584,10 +1691,15 @@ function validateEmail(){
       localStorage.setItem('student_classe', resp.classe || '');
       APP.email = email; APP.classe = resp.classe || '';
       if (oldEmail && oldEmail !== email) resetProgression();
-      TRACKING.sessionId = new Date().toISOString();
-      document.getElementById('emailOverlay').style.display = 'none';
-      startGlobalTimer();
-      onEmailValidated();
+      // REPRISE : on cherche d'abord où l'élève s'était arrêté (appareil + feuille Google).
+      // C'est beginSession() qui fixe TRACKING.sessionId : la session reprise, ou une nouvelle.
+      btn.textContent = '⏳ Recherche de ta progression…'; btn.disabled = true;
+      beginSession(email, () => {
+        btn.textContent = '✅ Vérifier et commencer'; btn.disabled = false;
+        document.getElementById('emailOverlay').style.display = 'none';
+        startGlobalTimer();
+        onEmailValidated();
+      });
     } else {
       errDiv.textContent = "⚠️ Cette adresse email n'est pas enregistrée. Vérifie l'orthographe ou demande à ton professeur de t'ajouter à la liste.";
       input.style.borderColor = '#ff4060';
@@ -1604,22 +1716,43 @@ function resetProgression(){ resetState(); console.log('[TRACKING] Progression r
 
 /* TRACKING — Chronomètres */
 function startGlobalTimer(){
-  APP.globalTimerStart = Date.now();
+  APP.globalTimerStart = Date.now() - (APP.resumeElapsed || 0) * 1000;   // REPRISE : le chronomètre visible continue
+  APP.lastSeen = Date.now();
   const el = document.getElementById('globalTimer'); if (el) el.style.display = 'inline';
   if (APP.globalTimerInterval) clearInterval(APP.globalTimerInterval);
   APP.globalTimerInterval = setInterval(updateTimerDisplay, 1000); updateTimerDisplay();
 }
 function updateTimerDisplay(){
+  clockTick();
   const el = document.getElementById('globalTimer'); if (!el || !APP.globalTimerStart) return;
   const elapsed = Math.floor((Date.now() - APP.globalTimerStart) / 1000);
   el.textContent = '⏱️ ' + String(Math.floor(elapsed/60)).padStart(2,'0') + ':' + String(elapsed%60).padStart(2,'0');
 }
-function startExerciseTimer(exIdx){ APP.exerciseStartTime = Date.now(); APP.scoreBeforeExercise = APP.score || 0; }
+function startExerciseTimer(exIdx){ APP.exerciseStartTime = Date.now(); APP.scoreBeforeExercise = (APP.score || 0) - levelEarned(exIdx); }
+// REPRISE : le temps d'une mission = secondes des séances précédentes (APP.levelTime) + séance en cours.
+function pauseLevelTimer(){
+  if (APP.exerciseStartTime && APP.timerLevel != null) APP.levelTime[APP.timerLevel] = (APP.levelTime[APP.timerLevel] || 0) + (Date.now() - APP.exerciseStartTime) / 1000;
+  APP.exerciseStartTime = null;
+}
+// Une longue absence (ordinateur en veille, onglet laissé ouvert jusqu'au lendemain) n'est pas comptée.
+const ABSENCE_MAX = 5 * 60 * 1000;
+function clockTick(){
+  if (document.hidden) return;
+  const now = Date.now(), gap = now - APP.lastSeen;
+  if (gap > ABSENCE_MAX){
+    if (APP.globalTimerStart) APP.globalTimerStart += gap;
+    if (APP.exerciseStartTime) APP.exerciseStartTime += gap;
+  }
+  APP.lastSeen = now;
+}
+// Instant jusqu'où compter le temps : maintenant, sauf si la page est masquée ou en veille depuis longtemps.
+function effectiveNow(){ const now = Date.now(); return (now - APP.lastSeen > ABSENCE_MAX) ? APP.lastSeen : now; }
 function stopExerciseTimer(exIdx){
-  if (!APP.exerciseStartTime) return null;
-  const tempsSec = Math.round((Date.now() - APP.exerciseStartTime) / 1000);
-  APP.exerciseTimes[exIdx] = tempsSec; APP.exerciseStartTime = null; APP.timerLevel = null;
-  const deltaPoints = (APP.score || 0) - APP.scoreBeforeExercise;
+  clockTick();
+  if (APP.timerLevel === exIdx){ pauseLevelTimer(); APP.timerLevel = null; }
+  const tempsSec = Math.round(APP.levelTime[exIdx] || 0);
+  APP.exerciseTimes[exIdx] = tempsSec; delete APP.levelTime[exIdx];
+  const deltaPoints = levelEarned(exIdx);     // = score après − score avant la mission, même après une reprise
   APP.exerciseScores[exIdx] = deltaPoints;
   return { points: deltaPoints, temps: tempsSec };
 }
@@ -1718,9 +1851,311 @@ function renderLeaderboard(data, tab){
 }
 
 /* ============================================================
+   REPRISE — l'élève retrouve sa partie là où il s'était arrêté
+   ------------------------------------------------------------
+   Deux sources, fusionnées après la vérification de l'email :
+   1. la feuille Google (onglet « Résultats ») : les missions TERMINÉES
+      de la dernière partie, avec leur identifiant de session. Fonctionne
+      sur n'importe quel appareil ;
+   2. la sauvegarde sur l'appareil (localStorage) : l'état exact, question
+      par question, y compris une mission en cours. Même appareil et même
+      navigateur seulement.
+   La partie reprise garde son identifiant de session : dans le classement
+   « dernière partie », les missions d'hier et d'aujourd'hui s'additionnent.
+   Tout est tracé dans la console (F12) sous l'étiquette [REPRISE].
+   ============================================================ */
+const SAVE_VERSION = 1;
+const SAVE_PREFIX = 'reprise|';
+// Empreinte du contenu : si les questions changent, les anciennes sauvegardes locales sont ignorées.
+const CONTENT_SIG = (function(){
+  const s = LEVELS.map(lv => lv.trackName + '#' + lv.questions.map(q => q.type + q.pts + '/' +
+    (q.type === 'facture' ? docFields(q.doc).length : (q.items || q.pairs || q.steps || q.answers || q.sentences || q.options || []).length)).join(',')).join('|');
+  let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+})();
+function saveKey(email){ return SAVE_PREFIX + TRACKING.appName + '|' + email; }
+
+/* ---------- 1. Sauvegarde sur l'appareil ---------- */
+function snapshot(){
+  clockTick();
+  const qs = {};
+  Object.keys(APP.qs).forEach(k => {
+    const st = APP.qs[k], d = APP.done[+k.split('_')[0]];
+    if (d && d.fromServer) return;                                   // reconstruit à partir du score de la mission
+    if (d) { qs[k] = { done:true, status:st.status, earned:st.earned, firstPts:st.firstPts }; return; }   // mission terminée : l'essentiel suffit
+    const c = Object.assign({}, st); delete c.order; delete c.bounced; qs[k] = c;                          // mission en cours : tout l'état
+  });
+  const lt = Object.assign({}, APP.levelTime), now = effectiveNow();
+  if (APP.exerciseStartTime && APP.timerLevel != null) lt[APP.timerLevel] = (lt[APP.timerLevel] || 0) + Math.max(0, now - APP.exerciseStartTime) / 1000;
+  return { v:SAVE_VERSION, sig:CONTENT_SIG, app:TRACKING.appName, email:APP.email, sid:TRACKING.sessionId, savedAt:Date.now(),
+    streak:APP.streak, bestStreak:APP.bestStreak, pred:APP.pred, badges:[...APP.badges], done:APP.done, qs, levelTime:lt, level:APP.lastLevel,
+    elapsed: APP.globalTimerStart ? Math.max(0, Math.round((now - APP.globalTimerStart) / 1000)) : 0 };
+}
+function persist(){
+  if (!APP.ready || !APP.email || !TRACKING.sessionId) return;
+  try {
+    const k = saveKey(APP.email);
+    if (!hasProgress()){ localStorage.removeItem(k); return; }       // une partie vide ne doit pas masquer celle du serveur
+    const data = JSON.stringify(snapshot());
+    try { localStorage.setItem(k, data); }
+    catch(e){ purgeSaves(k, true); localStorage.setItem(k, data); }  // stockage plein : on libère de la place, puis on réessaie
+  } catch(e){ console.warn('[REPRISE] Sauvegarde sur l\'appareil impossible :', e && e.message); }
+}
+let persistTimer = null;
+function persistSoon(){ clearTimeout(persistTimer); persistTimer = setTimeout(persist, 400); }
+// Supprime les sauvegardes de plus de 120 jours (et, si « force », la moitié la plus ancienne des autres).
+function purgeSaves(keep, force){
+  try {
+    const items = [];
+    for (let i = 0; i < localStorage.length; i++){
+      const k = localStorage.key(i); if (!k || k.indexOf(SAVE_PREFIX) !== 0 || k === keep) continue;
+      let at = 0; try { at = (JSON.parse(localStorage.getItem(k)) || {}).savedAt || 0; } catch(e){}
+      items.push({ k, at });
+    }
+    const limit = Date.now() - 120 * 864e5;
+    items.sort((a,b) => a.at - b.at);
+    items.forEach((it,i) => { if (it.at < limit || (force && i < Math.ceil(items.length / 2))) localStorage.removeItem(it.k); });
+  } catch(e){}
+}
+function loadLocal(email){
+  try {
+    const raw = localStorage.getItem(saveKey(email)); if (!raw) return null;
+    const d = JSON.parse(raw);
+    if (!d || d.v !== SAVE_VERSION || d.sig !== CONTENT_SIG || d.email !== email || !d.sid || !d.qs || typeof d.qs !== 'object'){
+      console.log('[REPRISE] Sauvegarde de l\'appareil ignorée (autre version de l\'application)'); return null; }
+    return d;
+  } catch(e){ console.warn('[REPRISE] Sauvegarde de l\'appareil illisible :', e && e.message); return null; }
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) persist(); else clockTick(); });
+window.addEventListener('pagehide', persist);
+
+/* ---------- 2. Lecture de la feuille Google (JSONP) ---------- */
+function jsonpGet(url, onData, onFail, delai){
+  const cbName = '_pg_' + Date.now() + '_' + Math.floor(Math.random() * 100000);
+  let fini = false;
+  const cleanup = () => { const s = document.getElementById(cbName); if (s) s.remove(); };
+  const to = setTimeout(() => { if (fini) return; fini = true; window[cbName] = function(){ delete window[cbName]; }; cleanup(); onFail('délai dépassé'); }, delai || 10000);
+  window[cbName] = function(r){ if (fini) return; fini = true; clearTimeout(to); delete window[cbName]; cleanup(); onData(r); };
+  const s = document.createElement('script'); s.id = cbName;
+  s.src = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'callback=' + cbName;
+  s.onerror = () => { if (fini) return; fini = true; clearTimeout(to); delete window[cbName]; cleanup(); onFail('erreur de connexion'); };
+  document.body.appendChild(s);
+}
+// « Mission 1 — Échauffement… » -> « mission1echauffement… » (comparaison tolérante)
+function normName(x){ return (x == null ? '' : String(x)).toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, ''); }
+function toNum(v){
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  if (typeof v === 'string' && v.trim() !== ''){ const x = Number(v.trim().replace(',', '.')); return isFinite(x) ? x : null; }
+  return null;
+}
+// Le tableau de résultats d'une réponse, quel que soit le nom de sa clé.
+function rowsOf(resp){
+  if (!resp || typeof resp !== 'object') return null;
+  let a = resp.niveaux || resp.rows || resp.resultats || resp.results || resp.levels || resp.data;
+  if (!Array.isArray(a)) a = Object.keys(resp).map(k => resp[k]).find(v => Array.isArray(v));
+  return Array.isArray(a) ? a : null;
+}
+// Lignes ramenées à une forme unique { l, p, s, t, sid }, que les champs s'appellent
+// niveau/points/temps/session (noms longs) ou n/p/s/sid (format compact du dashboard).
+function normRows(arr){
+  const names = LEVELS.map(lv => normName(lv.trackName));
+  const out = [];
+  arr.forEach((r, idx) => {
+    if (typeof r === 'string') r = { niveau:r };
+    if (!r || typeof r !== 'object') return;
+    const f = {}; Object.keys(r).forEach(k => { f[normName(k)] = r[k]; });
+    const get = keys => { for (let i = 0; i < keys.length; i++){ const v = f[keys[i]]; if (v !== undefined && v !== null && v !== '') return v; } return undefined; };
+    const l = names.indexOf(normName(get(['niveau','n','level','exercice','nom','name'])));
+    const p = toNum(get(['points','p','pts','score','totalpoints']));
+    if (l < 0 || p == null) return;
+    const sid = get(['session','sid','sessionid','idsession']);
+    out.push({ l, p, idx, s: toNum(get(['tempssecondes','temps','s','totaltemps','duree','time'])) || 0,
+      t: String(get(['timestamp','t','date','lastactivity']) || ''), sid: sid == null ? null : String(sid) });
+  });
+  return out;
+}
+function rowAfter(a, b){ const ta = Date.parse(a.t), tb = Date.parse(b.t); if (!isNaN(ta) && !isNaN(tb) && ta !== tb) return ta > tb; return a.idx > b.idx; }
+// Une partie = les lignes qui portent le même identifiant de session (à défaut, l'horodatage : même règle que le dashboard).
+function groupSessions(rows, sansSession){
+  const map = {};
+  rows.forEach(r => {
+    const sid = sansSession ? '' : (r.sid != null ? r.sid : r.t);
+    const s = map[sid] || (map[sid] = { sid: sansSession ? null : sid, levels:{} });
+    if (!s.levels[r.l] || rowAfter(r, s.levels[r.l])) s.levels[r.l] = r;
+  });
+  return Object.keys(map).map(k => map[k]);
+}
+// Interroge le serveur par étapes et rend { ok, source, sansSession, sessions:[{ sid, levels:{ l:{p,s} } }] }.
+function fetchServerProgress(email, done){
+  const base = TRACKING.scriptUrl, mail = encodeURIComponent(email), app = encodeURIComponent(TRACKING.appName), appKey = normName(TRACKING.appName);
+  const finish = (rows, source, sansSession) => done({ ok:true, source, sansSession:!!sansSession, sessions:groupSessions(rows, !!sansSession) });
+  const echec = secours => secours ? finish(secours, 'student_app sans identifiant de session', true) : done({ ok:false, sessions:[] });
+
+  // Étape 3 — toutes les lignes (format documenté : t, e, c, a, n, p, m, s, sid) ; on ne garde que celles de l'élève pour cette application.
+  const dashboard = secours => jsonpGet(`${base}?action=dashboard`, resp => {
+    const all = resp && Array.isArray(resp.rows) ? resp.rows : null;
+    console.log('[REPRISE] 3/3 dashboard →', all ? all.length + ' lignes reçues' : resp);
+    if (!all) return echec(secours);
+    finish(normRows(all.filter(r => r && String(r.e || r.email || '').toLowerCase().trim() === email && normName(r.a || r.app || r.application) === appKey)), 'dashboard');
+  }, err => { console.warn('[REPRISE] 3/3 dashboard : ' + err); echec(secours); }, 15000);
+
+  // Étape 2 — contrôle quand l'étape 1 ne trouve rien : l'élève figure-t-il au classement de l'application ?
+  const controle = () => {
+    let url = `${base}?action=leaderboard_app&app=${app}&mode=all`;
+    if (APP.classe) url += `&classe=${encodeURIComponent(APP.classe)}`;
+    jsonpGet(url, resp => {
+      const lb = (resp && (resp.leaderboard || resp.data)) || [];
+      const me = Array.isArray(lb) ? lb.find(r => r && String(r.email || '').toLowerCase() === email) : null;
+      const nb = me ? Number(me.niveauxCompletes || me.niveaux || 0) : 0;
+      console.log('[REPRISE] 2/3 leaderboard_app → ' + (me ? nb + ' mission(s) au classement' : 'élève absent du classement'));
+      if (me && (nb >= 1 || Number(me.totalPoints || 0) > 0)) return dashboard(null);   // des résultats existent : on va les chercher
+      finish([], 'student_app');
+    }, err => { console.warn('[REPRISE] 2/3 leaderboard_app : ' + err); finish([], 'student_app'); }, 10000);
+  };
+
+  // Étape 1 — les résultats de cet élève pour cette application (l'appel le plus léger).
+  jsonpGet(`${base}?action=student_app&email=${mail}&app=${app}`, resp => {
+    console.log('[REPRISE] 1/3 student_app →', resp);
+    const arr = rowsOf(resp);
+    if (!arr) return dashboard(null);                                   // réponse non reconnue
+    if (!arr.length) return controle();                                 // aucun résultat : on contrôle avant de conclure
+    const rows = normRows(arr);
+    if (rows.length && rows.every(r => r.sid != null)) return finish(rows, 'student_app');
+    console.log('[REPRISE] student_app ne donne pas ' + (rows.length ? 'l\'identifiant de session' : 'de lignes exploitables') + ' : lecture par dashboard');
+    dashboard(rows.length ? rows : null);
+  }, err => { console.warn('[REPRISE] 1/3 student_app : ' + err); dashboard(null); }, 10000);
+}
+
+/* ---------- 3. Reconstruction de l'état ---------- */
+function sidTime(s){ const t = Date.parse(s); return isNaN(t) ? null : t; }
+function sidCmp(a, b){ const ta = sidTime(a), tb = sidTime(b); if (ta != null && tb != null && ta !== tb) return ta - tb; a = String(a); b = String(b); return a < b ? -1 : a > b ? 1 : 0; }
+function sameSid(a, b){
+  if (a == null || b == null) return false;
+  if (String(a) === String(b)) return true;
+  const ta = sidTime(a), tb = sidTime(b); return ta != null && tb != null && Math.abs(ta - tb) < 1000;
+}
+// Mission terminée dont on ne connaît que le score (ligne de la feuille Google).
+function applyServerLevel(l, row){
+  const lv = LEVELS[l];
+  const earned = Math.max(0, Math.min(lv.maxPoints, Math.round((toNum(row.p) || 0) * 100) / 100));
+  const ratio = lv.maxPoints ? earned / lv.maxPoints : 0;
+  lv.questions.forEach((Q,i) => {
+    const st = newState(l,i);
+    st.done = true; st.status = 'server'; st.est = true; st.earned = Q.pts * ratio;   // répartition proportionnelle : sert au bilan par indicateur (« ≈ »)
+    APP.qs[key(l,i)] = st;
+  });
+  APP.done[l] = { earned, max:lv.maxPoints, n:lv.questions.length, fromServer:true, temps:Math.max(0, Math.round(toNum(row.s) || 0)) };
+  delete APP.levelTime[l]; delete APP.pred[l];
+}
+// État exact relu depuis l'appareil ; chaque valeur est contrôlée avant d'être reprise.
+function applyLocal(d){
+  resetState();
+  const num = (v, max) => { v = Number(v); return isFinite(v) ? Math.max(0, max == null ? v : Math.min(max, v)) : 0; };
+  const OBJ = ['place','es','vals','fs','bad','flags','elim','smSel'];
+  LEVELS.forEach((lv,l) => {
+    const dl = d.done && d.done[l];
+    if (dl && dl.fromServer){ applyServerLevel(l, { p:dl.earned, s:dl.temps }); return; }
+    let all = true;
+    lv.questions.forEach((Q,i) => {
+      const s = d.qs[key(l,i)];
+      if (!s || typeof s !== 'object'){ all = false; return; }
+      const base = newState(l,i), st = Object.assign({}, base, s, { order:base.order, bounced:{} });
+      OBJ.forEach(f => { if (!st[f] || typeof st[f] !== 'object') st[f] = {}; });
+      st.done = !!st.done; st.att = Number(st.att) ? 1 : 0; st.fa = num(st.fa); delete st.est;
+      st.earned = st.done ? num(st.earned, Q.pts) : 0; st.firstPts = st.done ? num(st.firstPts, Q.pts) : 0;
+      if (st.done && ['correct','hint','shown'].indexOf(st.status) < 0) st.status = 'shown';
+      if (!st.done) st.status = null;
+      if (st.fb && typeof st.fb.html !== 'string') st.fb = null;
+      if (!st.done) all = false;
+      APP.qs[key(l,i)] = st;
+    });
+    if (dl && all){                                                   // mission terminée : le bilan est recalculé à partir des questions
+      const qs = lv.questions.map((_,i) => APP.qs[key(l,i)]), counts = { correct:0, hint:0, shown:0 };
+      qs.forEach(s => counts[s.status]++);
+      APP.done[l] = { earned:qs.reduce((t,s) => t + s.earned, 0), max:lv.maxPoints, first:qs.reduce((t,s) => t + s.firstPts, 0), counts, n:qs.length };
+    }
+    const pv = d.pred && d.pred[l];
+    if (pv === 0.5 || pv === 0.75 || pv === 1) APP.pred[l] = pv;
+    if (!APP.done[l] && d.levelTime && num(d.levelTime[l]) > 0) APP.levelTime[l] = num(d.levelTime[l]);
+  });
+  APP.streak = Math.round(num(d.streak)); APP.bestStreak = Math.max(APP.streak, Math.round(num(d.bestStreak)));
+  (Array.isArray(d.badges) ? d.badges : []).forEach(id => { if (BADGES.some(b => b.id === id)) APP.badges.add(id); });
+  if (LEVELS[d.level]) APP.lastLevel = +d.level;
+  APP.resumeElapsed = Math.round(num(d.elapsed));
+}
+// Choisit la partie à reprendre (la plus récente, comme le classement « dernière partie ») et reconstruit l'état.
+function applyResume(local, srv){
+  let best = null;                                                    // dernière partie connue du serveur
+  if (srv.ok) srv.sessions.forEach(s => { if (Object.keys(s.levels).length && (!best || sidCmp(s.sid, best.sid) > 0)) best = s; });
+  let mode = 'nouvelle', same = null;
+  if (local && best && !srv.sansSession){
+    if (sameSid(local.sid, best.sid)){ mode = 'appareil'; same = best; }
+    else if (sidCmp(best.sid, local.sid) > 0) mode = 'serveur';       // une partie plus récente existe sur le serveur
+    else { mode = 'appareil'; same = srv.sessions.find(s => sameSid(s.sid, local.sid)) || null; }
+  } else if (local) mode = 'appareil';
+  else if (best) mode = 'serveur';
+
+  let sid = null;
+  if (mode === 'appareil'){
+    applyLocal(local); sid = local.sid;
+    if (same){
+      sid = same.sid;                                                 // même partie : on garde l'écriture exacte du serveur
+      Object.keys(same.levels).forEach(l => { l = +l; if (!APP.done[l]) applyServerLevel(l, same.levels[l]); });   // mission terminée sur un autre appareil
+    }
+    if (srv.ok && !srv.sansSession) LEVELS.forEach((_,l) => { if (APP.done[l] && !APP.done[l].fromServer && !(same && same.levels[l]))
+      console.warn('[REPRISE] ⚠️ Mission ' + (l+1) + ' terminée sur cet appareil mais absente de la feuille Google (envoi perdu ?)'); });
+  } else if (mode === 'serveur'){
+    resetState();
+    Object.keys(best.levels).forEach(l => applyServerLevel(+l, best.levels[l]));
+    sid = best.sid;                                                   // null si le serveur ne donne pas la session : nouvelle session ci-dessous
+    APP.resumeElapsed = LEVELS.reduce((t,_,l) => t + ((APP.done[l] && APP.done[l].temps) || 0), 0);
+  } else resetState();
+
+  // Valeurs dérivées
+  APP.score = LEVELS.reduce((t,_,l) => t + (APP.done[l] && APP.done[l].fromServer ? APP.done[l].earned : levelEarned(l)), 0);
+  APP.completed = new Set(LEVELS.map((_,l) => l).filter(l => APP.done[l]));   // anti-doublon : une mission déjà enregistrée n'est jamais renvoyée
+  if (APP.done[0]) APP.badges.add('b1');
+  if (LEVELS.every((_,l) => APP.done[l])) APP.badges.add('b8');
+  APP.rankIdx = rankIndex(APP.score);
+  if (APP.lastLevel != null && (APP.done[APP.lastLevel] || !isUnlocked(APP.lastLevel))) APP.lastLevel = null;
+  TRACKING.sessionId = sid || new Date().toISOString();
+  APP.resume = { mode, source: srv.ok ? srv.source : null, failed: !srv.ok };
+  console.log('[REPRISE] Partie ' + (mode === 'nouvelle' ? 'nouvelle' : 'reprise depuis ' + (mode === 'appareil' ? 'cet appareil' : 'la feuille Google')) +
+    ' · session ' + TRACKING.sessionId + ' · missions terminées : ' + ([...APP.completed].map(l => l + 1).join(', ') || 'aucune') +
+    ' · ' + APP.score + ' XP' + (srv.ok ? ' · serveur lu par ' + srv.source : ' · ⚠️ serveur injoignable'));
+  if (mode === 'serveur' && !sid) console.warn('[REPRISE] ⚠️ Le serveur ne renvoie pas l\'identifiant de session : la suite sera enregistrée comme une nouvelle partie dans le classement.');
+}
+// Appelée après la vérification de l'email : recharge la progression, puis lance l'application.
+function beginSession(email, then){
+  APP.ready = false;
+  const local = loadLocal(email);
+  console.log('[REPRISE] Sauvegarde sur cet appareil : ' + (local ? 'oui (partie du ' + local.sid + ')' : 'non'));
+  fetchServerProgress(email, srv => {
+    applyResume(local, srv);
+    APP.ready = true;
+    then();
+    persist();
+  });
+}
+// Bouton « Réessayer » de l'accueil, quand le serveur n'a pas répondu et que rien n'a encore été commencé.
+function retryResume(){
+  if (APP.retrying || hasProgress()) return;
+  APP.retrying = true; render();
+  fetchServerProgress(APP.email, srv => {
+    APP.retrying = false;
+    if (!hasProgress()){
+      APP.ready = false; applyResume(loadLocal(APP.email), srv); APP.ready = true;
+      APP.globalTimerStart = Date.now() - (APP.resumeElapsed || 0) * 1000;
+    }
+    render();
+  });
+}
+
+/* ============================================================
    INIT
    ============================================================ */
 function init(){
+  purgeSaves(null, false);
   renderScreen();
   showEmailModal();   // ← TOUJOURS, même si email en localStorage
 }
